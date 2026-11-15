@@ -63,14 +63,36 @@ sudo dnf install python3-tkinter
 
 ## Install
 
+Install it with [pipx](https://pipx.pypa.io). It gets its own environment, so nothing else on your system is affected:
+
+```bash
+pipx install "lulim[voice] @ git+https://github.com/KillGorack/LULIM.git"
+lulim --install-menu
+```
+
+The first command installs the `lulim` command. The second adds **LuLiM** to your applications menu.
+`[voice]` adds Speak (Piper) and dictation (Whisper). To install without voice, leave it out:
+`pipx install git+https://github.com/KillGorack/LULIM.git`.
+
+- **Update:** `pipx upgrade lulim`
+- **Uninstall:** `lulim --uninstall-menu`, then `pipx uninstall lulim`. Your chats, settings and voices
+  in `~/.local/share/quen/` are kept.
+
+No models are installed with the app. The LLMs come from Ollama, the voices go in
+`~/.local/share/quen/voices/` (see [Configuration](#configuration)), and Whisper downloads its own model
+on first use.
+
+### Run from source (development)
+
 ```bash
 git clone https://github.com/KillGorack/LULIM.git
 cd LULIM
-pip install --user customtkinter requests pillow
-pip install --user pygments  # optional: syntax highlighting
-pip install --user piper-tts  # optional: Speak link
-pip install --user faster-whisper  # optional: dictation
+pip install --user customtkinter requests pillow pygments
+pip install --user piper-tts faster-whisper  # optional: Speak and dictation
+./main.py
 ```
+
+To install your local copy instead of the GitHub one: `pipx install --force "lulim[voice] @ file://$PWD"`
 
 Pull a model if you don't have one yet. The default is `qwen2.5-coder:7b`:
 
@@ -80,11 +102,7 @@ ollama pull qwen2.5-coder:7b
 
 ## Run
 
-```bash
-./main.py
-```
-
-or `python3 main.py`.
+Open **LuLiM** from your applications menu, or run `lulim`. From the source folder, run `./main.py`.
 
 - **Enter** sends the message
 - **Shift+Enter** adds a new line
@@ -96,7 +114,7 @@ or `python3 main.py`.
 
 ## Configuration
 
-These settings are constants at the top of `main.py`:
+These settings are constants at the top of `lulim/app.py`:
 
 | Constant   | Default                                 | What it is                          |
 |------------|-----------------------------------------|-------------------------------------|
@@ -112,8 +130,10 @@ For the Speak link, put a Piper voice (its `.onnx` and `.onnx.json` files) in
 
 ```bash
 mkdir -p ~/.local/share/quen/voices && cd ~/.local/share/quen/voices
-python3 -m piper.download_voices en_US-lessac-medium
+~/.local/share/pipx/venvs/lulim/bin/python -m piper.download_voices en_US-lessac-medium
 ```
+
+(When running from source, use `python3 -m piper.download_voices` instead.)
 
 With several voices there, set `"voice": "en_US-lessac-medium"` in `settings.json` to pick one;
 otherwise the first one (alphabetically) is used. Voices can be heard at
@@ -132,11 +152,17 @@ lets the model remember more of a long chat, but uses more memory (VRAM/RAM).
 
 ## Files
 
-- `main.py` is the window, the sidebar, the Ollama connection and chat saving
-- `render.py` is the streaming Markdown renderer for replies
-- `icon.png` is the window icon
-- `icons/` holds the toolbar and chat list icons from [Lucide](https://lucide.dev)
-  (ISC license, see `icons/LICENSE`). They are white PNGs tinted to the theme at runtime;
+- `pyproject.toml` is the package info: name, version, dependencies, the `lulim` command and the `voice` extra
+- `main.py` runs the app from the source folder
+- `lulim/__main__.py` starts the app and handles `--install-menu`, `--uninstall-menu` and `--version`
+- `lulim/app.py` is the window, the sidebar, the Ollama connection and chat saving
+- `lulim/render.py` is the streaming Markdown renderer for replies
+- `lulim/speech.py` reads replies aloud with Piper
+- `lulim/listen.py` is dictation with Whisper
+- `lulim/desktop.py` writes and removes the applications-menu entry
+- `lulim/assets/icon.png` is the window icon
+- `lulim/assets/` also holds the toolbar and chat list icons from [Lucide](https://lucide.dev)
+  (ISC license, see `lulim/assets/LICENSE`). They are white PNGs tinted to the theme at runtime;
   to add one, convert the Lucide SVG to a 96×96 white PNG and load it by name with `load_icon`
 
 ## License

@@ -1,2 +1,18 @@
 __pycache__/
 *.pyc
+
+# Packaging
+build/
+dist/
+*.egg-info/
+.venv*/
+
+# Models never go in the repo (voices, Whisper, LLM weights)
+*.onnx
+*.onnx.json
+*.gguf
+*.safetensors
+*.bin
+*.pt
+models/
+voices/
