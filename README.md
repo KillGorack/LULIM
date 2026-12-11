@@ -40,6 +40,11 @@ built with Python and [CustomTkinter](https://github.com/TomSchimansky/CustomTki
   back and forth; saying nothing for a while, Esc or Stop ends the conversation
 - A settings window (gear button, or Ctrl+,) for the context size and temperature, the voice
   and speed for reading aloud (with a Test button), and the dictation options
+- Let it work on a folder (Settings → Work folder, for models that can use tools): it reads and
+  searches files, changes them, runs commands such as `python3 main.py` and looks at the pictures
+  they make. You allow or deny each change and command in the chat. The folder button in the toolbar
+  opens the work folder. Notes in its `knowledge/` folder help the model: `knowledge/overall.md` is
+  sent with every message, and the other files there are listed so it can read the ones it needs
 - Dark and light themes
 - Unloads the model from memory when you close the window
 

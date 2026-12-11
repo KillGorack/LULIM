@@ -11,6 +11,8 @@ import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
 
+import customtkinter as ctk
+
 try:  # optional: code blocks stay plain without it
     from pygments.lexers import get_lexer_by_name
     from pygments.token import Comment, Keyword, Name, Number, String
@@ -52,7 +54,7 @@ class ReplyRenderer:
         # priority (low -> high): inline styles beat line styles, headings beat bold
         for tag in ("ai", "error", "quote", "li0", "li1", "li2", "li3", "bold", "italic",
                     "bolditalic", "strike", "h1", "h2", "h3", "table", "inline", "inline_gap",
-                    "link", "code", "think", "think_head", "stats"):
+                    "link", "code", "think", "think_head", "tool", "stats"):
             tb.tag_raise(tag)
         for tag in SYNTAX_TAGS:  # above "code" so their colors win
             tb.tag_config(tag)
@@ -63,6 +65,7 @@ class ReplyRenderer:
 
         self.code_heads, self.rules, self.code_blocks = [], [], {}
         self.action_labels = {}  # action link -> its label while it shows e.g. "Copied"
+        self.ask_bar = None  # Allow / Deny buttons while a tool call waits on the user
         self.counter = 0
         self.start()
 
@@ -106,6 +109,9 @@ class ReplyRenderer:
         tb.tag_config("rule_line", spacing1=sp(8), spacing3=sp(8))
         tb.tag_config("think_head", font=small, spacing1=sp(2), spacing3=sp(6), lmargin1=4)
         tb.tag_config("think", font=small, lmargin1=sp(16), lmargin2=sp(16), spacing3=sp(2))
+        tb.tag_config("tool", font=(mono, px(size - 2)), lmargin1=sp(16), lmargin2=sp(16),
+                      spacing3=sp(2))
+        tb.tag_config("tool_embed", lmargin1=sp(16), spacing1=sp(4), spacing3=sp(8))
         tb.tag_config("stats", font=small, lmargin1=4, spacing1=sp(6))
 
 
@@ -114,7 +120,7 @@ class ReplyRenderer:
         tb = self.tb
         tb.tag_config("ai", foreground=t["ai_text"])
         tb.tag_config("error", foreground=t["error"])
-        for tag in ("quote", "think", "think_head", "stats"):
+        for tag in ("quote", "think", "think_head", "tool", "stats"):
             tb.tag_config(tag, foreground=t["muted"])
         for tag in ("code", "code_pad"):
             tb.tag_config(tag, background=t["code_bg"], lmargincolor=t["code_bg"],
@@ -130,6 +136,7 @@ class ReplyRenderer:
                 lbl.configure(bg=t["code_head_bg"], fg=t["code_head"])
         for rule in self.rules:
             rule.configure(bg=t["rule"])
+        self.style_ask()
 
     def full_width(self):
         return max(100, self.tb.winfo_width() - 2 * int(self.tb.cget("padx")) - 2)
@@ -167,7 +174,7 @@ class ReplyRenderer:
             self.tb.see("end")
         self.tb.configure(state="disabled")
 
-    def embed(self, widget, line_tag):
+    def embed(self, widget, *tags):
         tb = self.tb
         follow = self.at_bottom()
         tb.configure(state="normal")
@@ -178,7 +185,8 @@ class ReplyRenderer:
         start = tb.index("end-1c")
         tb.window_create("end", window=widget)
         tb.insert("end", "\n")
-        tb.tag_add(line_tag, start, "end-1c")
+        for tag in tags:
+            tb.tag_add(tag, start, "end-1c")
         if follow:
             tb.see("end")
         tb.configure(state="disabled")
@@ -377,6 +385,45 @@ class ReplyRenderer:
         r = self.tb.tag_ranges(head)
         text = self.tb.get(r[0], r[1]).rstrip("\n")
         self.set_think_head(head, ("▾" if hidden else "▸") + text[1:])
+
+    # ------------------------------------------------------------ tool calls
+
+    def tool(self, head, body):
+        """A tool call the model made: its heading, with the result folded under it."""
+        h, b = self.new_id("thead"), self.new_id("tbody")
+        self.insert(f"▸ {head}\n", ("think_head", h))
+        self.insert((body.rstrip("\n") or "(no output)") + "\n", ("tool", b))
+        self.tb.tag_config(b, elide=True)
+        self.tb.tag_bind(h, "<Button-1>", lambda e: self.toggle_think(h, b))
+
+    def ask(self, text, allow, deny):
+        """What the model wants to do, with Allow and Deny buttons under it;
+        drop_ask() removes it all once answered."""
+        self.insert(text.rstrip("\n") + "\n", ("tool", "act_ask"))
+        bar = tk.Frame(self.tb, bd=0)
+        self.ask_bar = bar
+        bar.buttons = [ctk.CTkButton(bar, text=label, width=72, height=26, command=cmd)
+                       for label, cmd in (("Allow", allow), ("Deny", deny))]
+        for i, b in enumerate(bar.buttons):
+            b.grid(row=0, column=i, padx=(0, 6) if i == 0 else 0)
+        self.style_ask()
+        self.forward_wheel(bar)
+        self.embed(bar, "tool_embed", "act_ask")
+
+    def style_ask(self):
+        bar, t = self.ask_bar, self.t
+        if bar is None or t is None:
+            return
+        bar.configure(bg=t["surface"])
+        for b, kind in zip(bar.buttons, ("allow", "deny")):
+            b.configure(fg_color=t[kind], hover_color=t[f"{kind}_hover"],
+                        text_color=t["ai_text"], bg_color=t["surface"])
+
+    def drop_ask(self):
+        self.drop_actions("ask")
+        if self.ask_bar is not None:
+            self.ask_bar.destroy()
+            self.ask_bar = None
 
     # ------------------------------------------------------------ block level
 

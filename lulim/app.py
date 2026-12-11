@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import warnings
 import tkinter as tk
 from tkinter import filedialog
@@ -19,15 +20,17 @@ import customtkinter as ctk
 import requests
 from PIL import Image
 
+from . import agent
 from .listen import MODEL as WHISPER_MODEL, SILENCE, Listener
 from .render import ReplyRenderer
 from .speech import Speaker, split_ready
 
 MODEL = "qwen2.5-coder:7b"
 URL = "http://localhost:11434/api/chat"
-UNLOAD_URL = "http://localhost:11434/api/generate"
+GENERATE_URL = "http://localhost:11434/api/generate"  # loads / unloads models
 TAGS_URL = "http://localhost:11434/api/tags"
 SHOW_URL = "http://localhost:11434/api/show"
+PS_URL = "http://localhost:11434/api/ps"  # models loaded in memory
 # context window to ask Ollama for (its own default is small, so long chats lose
 # their start); capped at what the model supports. Override with "num_ctx" in settings.json
 NUM_CTX = 16384
@@ -43,6 +46,7 @@ THEMES = {
     "dark": {
         "window": "#262626",
         "surface": "#171717",
+        "panel_border": "#333333",  # 1px edge around the panels
         "text": "#b1b1b1",
         "bubble": "#2e2e2e",
         "bubble_text": "#b1b1b1",
@@ -65,10 +69,15 @@ THEMES = {
         "syn_number": "#d1a173",
         "syn_builtin": "#80b3ad",
         "syn_func": "#8eaed4",
+        "allow": "#3d6b45",
+        "allow_hover": "#4a7d53",
+        "deny": "#7d3c3c",
+        "deny_hover": "#914848",
     },
     "light": {
         "window": "#bdb5a3",
         "surface": "#ded6c3",
+        "panel_border": "#a69d89",
         "text": "#332d24",
         "bubble": "#c9c0aa",
         "bubble_text": "#252118",
@@ -91,6 +100,10 @@ THEMES = {
         "syn_number": "#8a5220",
         "syn_builtin": "#2c6863",
         "syn_func": "#2f5d8a",
+        "allow": "#9fbf8f",
+        "allow_hover": "#8fb07f",
+        "deny": "#d19a8c",
+        "deny_hover": "#c38a7c",
     },
 }
 
@@ -148,6 +161,13 @@ def thumbnail(names, height):
     return tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
 
 
+def open_images(names):
+    """Open stored images in the desktop's image viewer."""
+    for n in names:
+        if (IMAGE_DIR / n).is_file():
+            subprocess.Popen(["xdg-open", str(IMAGE_DIR / n)])
+
+
 def clipboard_image():
     """Image on the clipboard as bytes, or None. Reads it with wl-paste (Tk can't
     get images from the Wayland clipboard). A copied image file counts too."""
@@ -183,6 +203,17 @@ def desktop_file_dialog(save, title, start, label, patterns):
         cmd += ["--save", f"--filename={start}"] if save else ["--multiple", "--separator=\n"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     return [p for p in r.stdout.splitlines() if p]
+
+
+def desktop_folder_dialog(title, start):
+    """The desktop's own folder picker (kdialog or zenity): [path], or [] if cancelled."""
+    if shutil.which("kdialog"):
+        cmd = ["kdialog", "--title", title, "--getexistingdirectory", str(start)]
+    else:
+        cmd = ["zenity", "--file-selection", "--directory", f"--title={title}",
+               f"--filename={start}/"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return [p for p in r.stdout.splitlines() if p][:1]
 
 
 def load_icon(name, color, size=18):
@@ -308,6 +339,7 @@ class MyApp(ctk.CTk):
         self.renderer = ReplyRenderer(self.response, self.font_size)
         tb.bind("<Configure>", lambda e: self.rewrap_bubbles(), add="+")
         self.bubbles = []
+        self.tool_thumbs = []  # pictures the model looked at, under their tool step
 
         self.entry = ctk.CTkTextbox(
             self,
@@ -335,12 +367,12 @@ class MyApp(ctk.CTk):
         self.stop_btn = ctk.CTkButton(self.entry, text="Stop", width=60, command=self.stop)
 
         # button bar between chat and entry, in groups split by thin dividers:
-        #   sidebar, new chat | attach, mic, speaker   (status)   model, system prompt | settings, theme
+        #   sidebar, new chat, work folder | attach, mic, speaker   (status)   context, model, system prompt | settings, theme
         self.toolbar = ctk.CTkFrame(self, corner_radius=self.response.cget("corner_radius"))
         self.toolbar.grid(row=1, column=1, sticky="ew", padx=10, pady=10)
-        self.toolbar.grid_columnconfigure(6, weight=1)
+        self.toolbar.grid_columnconfigure(7, weight=1)
         self.dividers = []
-        for col in (2, 9):
+        for col in (3, 11):
             d = tk.Frame(self.toolbar, width=1, height=18, bd=0)  # CTk won't draw 1px wide
             d.grid(row=0, column=col, padx=6)
             self.dividers.append(d)
@@ -351,15 +383,25 @@ class MyApp(ctk.CTk):
         self.sidebar_btn.grid(row=0, column=0, padx=(6, 2), pady=6)
         self.new_btn = ctk.CTkButton(self.toolbar, text="", width=32, command=self.new_chat)
         self.new_btn.grid(row=0, column=1, padx=(0, 2), pady=6)
+        # open the work folder in the file manager: only shown while one is set
+        self.folder_btn = ctk.CTkButton(self.toolbar, text="", width=32,
+                                        command=lambda: self.open_folder(self.settings["work_dir"]))
+        self.folder_btn.grid(row=0, column=2, padx=(0, 2), pady=6)
 
         # shown in the bar's empty middle while Ollama can't be reached
         self.status = ctk.CTkLabel(self.toolbar, text="", anchor="e")
-        self.status.grid(row=0, column=6, sticky="e", padx=8)
+        self.status.grid(row=0, column=7, sticky="e", padx=8)
         self.note = self.note_job = None  # brief message shown there, e.g. text size
+        self.load_start = None  # when the model started loading for this reply
+
+        # how full the context window is, from the latest reply's stats; hidden until there is one
+        self.ctx_bar = tk.Canvas(self.toolbar, highlightthickness=0, bd=0)
+        self.ctx_bar.grid(row=0, column=8, padx=(0, 10), pady=6)
+        self.ctx_use = None  # (tokens used, context size)
 
         # attach images: only shown when the current model can see them
         self.attach_btn = ctk.CTkButton(self.toolbar, text="", width=32, command=self.attach_dialog)
-        self.attach_btn.grid(row=0, column=3, padx=(0, 2), pady=6)
+        self.attach_btn.grid(row=0, column=4, padx=(0, 2), pady=6)
         self.model_infos = {}  # model -> {"ctx": trained context length, "vision": bool}
 
         # dictate into the entry: only shown when faster-whisper and a recorder are installed
@@ -367,7 +409,7 @@ class MyApp(ctk.CTk):
         self.dictation = None  # "listening", then "transcribing"
         self.conversing = False  # listen again once the reply to what you said is done
         self.mic_btn = ctk.CTkButton(self.toolbar, text="", width=32, command=self.toggle_dictation)
-        self.mic_btn.grid(row=0, column=4, padx=(0, 2), pady=6)
+        self.mic_btn.grid(row=0, column=5, padx=(0, 2), pady=6)
         if not self.listener.available():
             self.mic_btn.grid_remove()
         self.bind("<Control-m>", lambda e: (self.toggle_dictation(), "break")[1])
@@ -384,8 +426,7 @@ class MyApp(ctk.CTk):
             command=self.set_model,
         )
         self.model_menu.set(self.model)
-        self.title(f"LULIM - {self.model}")
-        self.model_menu.grid(row=0, column=7, padx=(0, 4), pady=6)
+        self.model_menu.grid(row=0, column=9, padx=(0, 4), pady=6)
 
         # read replies aloud as they come in: only shown when Piper and a voice are installed
         self.speaker = Speaker(VOICE_DIR)
@@ -395,20 +436,20 @@ class MyApp(ctk.CTk):
         self.speak_btn = ctk.CTkButton(
             self.toolbar, text="", width=32, command=self.toggle_auto_speak
         )
-        self.speak_btn.grid(row=0, column=5, padx=(0, 2), pady=6)
+        self.speak_btn.grid(row=0, column=6, padx=(0, 2), pady=6)
         if not self.speaker.available():
             self.speak_btn.grid_remove()
 
         self.prompt_btn = ctk.CTkButton(
             self.toolbar, text="", width=32, command=self.edit_system_prompt
         )
-        self.prompt_btn.grid(row=0, column=8, pady=6)
+        self.prompt_btn.grid(row=0, column=10, pady=6)
         self.prompt_win = None
 
         self.settings_btn = ctk.CTkButton(
             self.toolbar, text="", width=32, command=self.open_settings
         )
-        self.settings_btn.grid(row=0, column=10, padx=(0, 2), pady=6)
+        self.settings_btn.grid(row=0, column=12, padx=(0, 2), pady=6)
         self.settings_win = None
 
         self.theme_btn = ctk.CTkButton(
@@ -417,7 +458,7 @@ class MyApp(ctk.CTk):
             width=32,
             command=self.toggle_theme,
         )
-        self.theme_btn.grid(row=0, column=11, padx=(0, 6), pady=6)
+        self.theme_btn.grid(row=0, column=13, padx=(0, 6), pady=6)
 
         # sidebar: just the saved chats
         self.sidebar = ctk.CTkFrame(self, width=250, corner_radius=0, fg_color="transparent")
@@ -465,12 +506,17 @@ class MyApp(ctk.CTk):
         self.armed = self.armed_btn = None  # chat whose trash can was clicked once
         self.closing = False
 
+        self.answers = queue.Queue()  # Allow / Deny for the tool call waiting on you
+        self.asking = False
+        self.update_title()
+
         CHAT_DIR.mkdir(parents=True, exist_ok=True)
         self.cleanup_images()  # e.g. attached but never sent before the app closed
         self.apply_theme()
         self.update_attach_btn()
         if self.settings.get("sidebar_hidden"):
             self.sidebar.grid_remove()
+        self.after(300, self.preload)
         self.protocol("WM_DELETE_WINDOW", self.close)
 
         theme = lambda: self.t
@@ -478,12 +524,14 @@ class MyApp(ctk.CTk):
             (self.sidebar_btn, lambda: "Show chats (Ctrl+B)" if self.sidebar.winfo_manager() == ""
                                else "Hide chats (Ctrl+B)"),
             (self.new_btn, "New chat (Ctrl+N)"),
+            (self.folder_btn, lambda: f"Open work folder: {self.settings.get('work_dir', '')}"),
             (self.attach_btn, "Attach images (or paste one with Ctrl+V)"),
             (self.mic_btn, lambda: "Stop listening (Esc cancels)" if self.dictation == "listening"
                            else "Talk (Ctrl+M)"),
             (self.speak_btn, lambda: "Read replies aloud: " + ("on" if self.settings.get("auto_speak")
                                                                 else "off")),
             (self.model_menu, "Model to chat with"),
+            (self.ctx_bar, self.ctx_tip),
             (self.prompt_btn, "System prompt"),
             (self.settings_btn, "Settings (Ctrl+,)"),
             (self.theme_btn, lambda: "Light theme" if self.theme_name == "dark" else "Dark theme"),
@@ -532,6 +580,49 @@ class MyApp(ctk.CTk):
 
         self.note_job = self.after(ms, clear)
 
+    def tick_loading(self):
+        """Count up in the toolbar while the model loads (Ollama gives no progress)."""
+        if self.load_start is None:
+            return
+        secs = int(time.monotonic() - self.load_start)
+        self.show_note(f"Loading {self.model}… {secs}s", 1500)
+        self.after(1000, self.tick_loading)
+
+    def end_loading(self):
+        if self.load_start is not None:
+            self.load_start = None
+            self.show_note("", 1)
+
+    def preload(self):
+        """Load the model while you type, so the first reply doesn't wait for it.
+        Same options as a chat, or Ollama would load it again for the first message."""
+        if not self.online or self.model_loaded():
+            return
+        body = {"model": self.model, "options": self.model_options(self.num_ctx())}
+        self.load_start = time.monotonic()
+        self.tick_loading()
+
+        def load():
+            try:
+                requests.post(GENERATE_URL, json=body, timeout=600)
+            except requests.RequestException:
+                pass
+            return []
+
+        self.in_background(load, lambda result: self.end_loading())
+
+    def model_loaded(self):
+        """Is the current model in memory with the context size a chat asks for?
+        Loaded with another size (e.g. by `ollama run`), the next request loads it
+        again. True if Ollama can't say."""
+        try:
+            r = requests.get(PS_URL, timeout=2)
+            ctx = self.num_ctx()
+            return any(m.get("name") == self.model and m.get("context_length", ctx) == ctx
+                       for m in r.json().get("models", []))
+        except Exception:
+            return True
+
     def check_ollama(self):
         if self.online:
             return
@@ -544,9 +635,10 @@ class MyApp(ctk.CTk):
         self.model = self.pick_model(models)
         self.model_menu.configure(values=models)
         self.model_menu.set(self.model)
-        self.title(f"LULIM - {self.model}")
+        self.update_title()
         self.set_online(True)
         self.update_attach_btn()
+        self.preload()
 
     def model_info(self, model):
         """What Ollama reports about a model: {"ctx": trained context length or None,
@@ -561,12 +653,32 @@ class MyApp(ctk.CTk):
             self.model_infos[model] = {
                 "ctx": next((v for k, v in info.items() if k.endswith(".context_length")), None),
                 "vision": "vision" in data.get("capabilities", []),
+                "tools": "tools" in data.get("capabilities", []),
             }
         return self.model_infos[model]
 
     def has_vision(self):
         info = self.model_info(self.model)
         return bool(info and info["vision"])
+
+    def work_dir(self):
+        """The folder the model works in through its tools, or None while tools are
+        off: no folder chosen in settings, or a model that can't use tools."""
+        folder = self.settings.get("work_dir")
+        info = self.model_info(self.model)
+        if folder and Path(folder).is_dir() and info and info["tools"]:
+            return Path(folder)
+        return None
+
+    def update_title(self):
+        """Window title (with the work folder while tools are on) and the folder button."""
+        folder = self.work_dir()
+        self.title(f"LULIM - {self.model}" + (f" - {folder.name}/" if folder else ""))
+        chosen = self.settings.get("work_dir")
+        if chosen and Path(chosen).is_dir():
+            self.folder_btn.grid()
+        else:
+            self.folder_btn.grid_remove()
 
     def update_attach_btn(self):
         if self.has_vision():
@@ -603,8 +715,8 @@ class MyApp(ctk.CTk):
 
     def set_model(self, choice):
         self.model = choice
-        self.title(f"LULIM - {choice}")
         self.save_setting("model", choice)
+        self.update_title()
         self.update_attach_btn()
 
     def toggle_sidebar(self):
@@ -648,6 +760,8 @@ class MyApp(ctk.CTk):
         for box in (self.response, self.entry):
             box.configure(
                 fg_color=t["surface"],
+                border_width=1,
+                border_color=t["panel_border"],
                 text_color=t["text"],
                 scrollbar_button_color=t["scrollbar"],
                 scrollbar_button_hover_color=t["scrollbar_hover"],
@@ -655,7 +769,10 @@ class MyApp(ctk.CTk):
         self.renderer.apply_theme(t)
         for b in self.bubbles:
             b.configure(fg_color=t["bubble"], text_color=t["bubble_text"], bg_color=t["surface"])
-        self.container.configure(fg_color=t["surface"])
+        for label in self.tool_thumbs:
+            label.configure(bg=t["surface"])
+        self.container.configure(fg_color=t["surface"], border_width=1,
+                                 border_color=t["panel_border"])
         self.update_status()
         self.search.configure(
             fg_color=t["list_hover"],
@@ -667,11 +784,13 @@ class MyApp(ctk.CTk):
             scrollbar_button_color=t["scrollbar"],
             scrollbar_button_hover_color=t["scrollbar_hover"],
         )
-        self.toolbar.configure(fg_color=t["surface"])
+        self.toolbar.configure(fg_color=t["surface"], border_width=1,
+                               border_color=t["panel_border"])
+        self.update_ctx_bar()
         for d in self.dividers:
             d.configure(bg=t["rule"])
         # flat icon buttons on the bar: just the icon, highlighted on hover
-        for btn in (self.sidebar_btn, self.new_btn, self.attach_btn, self.mic_btn,
+        for btn in (self.sidebar_btn, self.new_btn, self.folder_btn, self.attach_btn, self.mic_btn,
                     self.speak_btn, self.prompt_btn, self.settings_btn, self.theme_btn):
             btn.configure(fg_color="transparent", hover_color=t["list_hover"])
         self.stop_btn.configure(
@@ -695,6 +814,7 @@ class MyApp(ctk.CTk):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # plain Tk images: we scale them ourselves
             for btn, name in ((self.sidebar_btn, "panel-left"), (self.new_btn, "square-pen"),
+                              (self.folder_btn, "folder"),
                               (self.attach_btn, "paperclip"), (self.prompt_btn, "scroll-text"),
                               (self.settings_btn, "settings"), (self.theme_btn, theme)):
                 self._icons[name] = load_icon(name, t["text"], size)
@@ -709,6 +829,37 @@ class MyApp(ctk.CTk):
         self._icons["trash-2"] = load_icon("trash-2", t["muted"], list_size)
         self._icons["trash-armed"] = load_icon("trash-2", t["error"], list_size)
         self.refresh_list()
+
+    CTX_FULL = 0.85  # the context bar turns red from here
+
+    def update_ctx_bar(self):
+        """Draw the context bar from the latest reply that has stats, or hide it."""
+        stats = next((m["stats"] for m in reversed(self.history)
+                      if m.get("stats", {}).get("ctx_max")), None)
+        self.ctx_use = stats and (stats["ctx"], stats["ctx_max"])
+        if not self.ctx_use:
+            self.ctx_bar.grid_remove()
+            return
+        t, scale = self.t, self.theme_btn._get_widget_scaling()
+        w, h = round(56 * scale), round(6 * scale)
+        bar = self.ctx_bar
+        bar.configure(width=w, height=h, bg=t["surface"])
+        bar.delete("all")
+        used, size = self.ctx_use
+        frac = min(1.0, used / size)
+        r = h / 2  # round caps: lines as thick as the bar
+        bar.create_line(r, r, w - r, r, width=h, capstyle="round", fill=t["list_hover"])
+        if frac > 0:
+            bar.create_line(r, r, r + (w - h) * frac, r, width=h, capstyle="round",
+                            fill=t["error"] if frac >= self.CTX_FULL else t["muted"])
+        bar.grid()
+
+    def ctx_tip(self):
+        if not self.ctx_use:
+            return ""
+        used, size = self.ctx_use
+        return (f"Context: {used:,} of {size:,} tokens used, {max(0, size - used):,} left "
+                f"({round(100 * used / size)}%)")
 
     def update_speak_btn(self):
         """Speaker icon while replies are read aloud as they come in, muted one otherwise."""
@@ -806,7 +957,7 @@ class MyApp(ctk.CTk):
         self.listener.cancel()
         try:
             requests.post(
-                UNLOAD_URL,
+                GENERATE_URL,
                 json={"model": self.model, "keep_alive": 0},
                 timeout=5,
             )
@@ -860,7 +1011,7 @@ class MyApp(ctk.CTk):
         """Drop the latest reply (if any; after an error there is none) and ask again."""
         if self.generating or not self.history:
             return
-        if self.history[-1]["role"] == "assistant":
+        while self.history and self.history[-1]["role"] != "user":
             self.history.pop()
         self.render_history()
         self.start_reply()
@@ -925,6 +1076,7 @@ class MyApp(ctk.CTk):
             self.stop_btn.place_forget()
             return
         self.stop_event.set()
+        self.answer(False)  # a tool call waiting on you
         # closing the stream unblocks the worker and makes Ollama abort the generation
         r = self.resp
         if r is not None:
@@ -938,11 +1090,18 @@ class MyApp(ctk.CTk):
         The system prompt goes first; it isn't saved with the chat, so editing it
         also applies to old chats when you continue them."""
         system = self.settings.get("system_prompt", "").strip()
+        folder = self.work_dir()
+        if folder:
+            system = "\n\n".join(x for x in (system, agent.PROMPT, agent.knowledge(folder)) if x)
         messages = [{"role": "system", "content": system}] if system else []
         # a model that can't see images gets just the text (e.g. after switching models)
         vision = any(m.get("images") for m in self.history) and self.has_vision()
         for m in self.history:
             msg = {"role": m["role"], "content": strip_think(m["content"])}
+            if m.get("tool_calls"):
+                msg["tool_calls"] = m["tool_calls"]
+            if m["role"] == "tool":
+                msg["tool_name"] = m["tool_name"]
             if vision and m.get("images"):
                 msg["images"] = [base64.b64encode((IMAGE_DIR / n).read_bytes()).decode()
                                  for n in m["images"] if (IMAGE_DIR / n).is_file()]
@@ -974,9 +1133,20 @@ class MyApp(ctk.CTk):
                 then(list(filedialog.askopenfilenames(parent=self, title=title, initialdir=start,
                                                       filetypes=types)))
             return
+        self.in_background(lambda: desktop_file_dialog(save, title, start, label, patterns), then)
+
+    def folder_dialog(self, then, title, start):
+        """Pick a folder, then then([path]) ([] if cancelled)."""
+        if shutil.which("kdialog") is None and shutil.which("zenity") is None:
+            p = filedialog.askdirectory(parent=self, title=title, initialdir=start)
+            then([p] if p else [])
+            return
+        self.in_background(lambda: desktop_folder_dialog(title, start), then)
+
+    def in_background(self, fn, then):
+        """Run a desktop dialog in a thread so the window keeps drawing; then(its result)."""
         result = []
-        t = threading.Thread(daemon=True, target=lambda: result.extend(
-            desktop_file_dialog(save, title, start, label, patterns)))
+        t = threading.Thread(daemon=True, target=lambda: result.extend(fn()))
         t.start()
 
         def wait():
@@ -1080,6 +1250,8 @@ class MyApp(ctk.CTk):
             wrap="word",
             font=("TkDefaultFont", self.font_size),
             fg_color=t["surface"],
+            border_width=1,
+            border_color=t["panel_border"],
             text_color=t["text"],
             scrollbar_button_color=t["scrollbar"],
             scrollbar_button_hover_color=t["scrollbar_hover"],
@@ -1130,7 +1302,8 @@ class MyApp(ctk.CTk):
         def section(title):
             """A panel like the chat area and toolbar; fields below go into it."""
             nonlocal sec, row, sections
-            sec = ctk.CTkFrame(win, fg_color=t["surface"],
+            sec = ctk.CTkFrame(win, fg_color=t["surface"], border_width=1,
+                               border_color=t["panel_border"],
                                corner_radius=self.response.cget("corner_radius"))
             sec.grid(row=sections, column=0, sticky="ew", padx=10, pady=(10, 0))
             sec.grid_columnconfigure(0, minsize=label_width)
@@ -1203,6 +1376,30 @@ class MyApp(ctk.CTk):
         field("Temperature", menu("temperature", temps, temp),
               "Lower sticks to the likeliest answer, higher varies more.")
 
+        section("Work folder")
+        folder = [self.settings.get("work_dir")]
+        shown = ctk.CTkLabel(sec, anchor="w", text_color=t["text"])
+
+        def set_folder(paths):
+            if paths:
+                folder[0] = paths[0] or None
+            p = folder[0]
+            shown.configure(text=p.replace(str(Path.home()), "~", 1) if p else "None (tools off)")
+
+        set_folder([])
+        get["work_dir"] = lambda: folder[0]
+        field("Folder", shown)
+        buttons = ctk.CTkFrame(sec, fg_color="transparent")
+        ctk.CTkButton(buttons, text="Choose…", command=lambda: self.folder_dialog(
+            set_folder, "Work folder", folder[0] or Path.home()), **button_style).grid(
+            row=0, column=0, padx=(0, 6))
+        ctk.CTkButton(buttons, text="Clear", command=lambda: set_folder([""]),
+                      **button_style).grid(row=0, column=1)
+        info = self.model_info(self.model)
+        field("", buttons, "The model can read, change and run things in this folder.\n"
+              "It asks you before it changes a file or runs a command."
+              + ("" if not info or info["tools"] else f"\n{self.model} can't use tools."))
+
         if self.speaker.available() or VOICE_DIR.is_dir():
             section("Reading aloud")
             voices = self.speaker.voices()
@@ -1244,6 +1441,7 @@ class MyApp(ctk.CTk):
         def save():
             for key, value in get.items():
                 self.save_setting(key, value())
+            self.update_title()
             win.destroy()
 
         def cancel():
@@ -1261,10 +1459,14 @@ class MyApp(ctk.CTk):
 
     def open_voice_dir(self):
         VOICE_DIR.mkdir(parents=True, exist_ok=True)
+        self.open_folder(VOICE_DIR)
+
+    def open_folder(self, path):
+        """Show a folder in the desktop's file manager."""
         if sys.platform == "win32":
-            os.startfile(VOICE_DIR)
+            os.startfile(path)
         else:
-            subprocess.Popen(["xdg-open", str(VOICE_DIR)])
+            subprocess.Popen(["xdg-open", str(path)])
 
     def model_options(self, ctx):
         """Ollama options: the context window, and the temperature if one is set
@@ -1275,21 +1477,50 @@ class MyApp(ctk.CTk):
         return options
 
     def worker(self):
-        reply = thinking = ""
-        stats = None
+        stats, stopped = None, False
         try:
             ctx = self.num_ctx()
-            with requests.post(
-                URL,
-                json={
-                    "model": self.model,
-                    "messages": self.payload_messages(),
-                    "stream": True,
-                    "options": self.model_options(ctx),
-                },
-                stream=True,
-                timeout=300,
-            ) as r:
+            folder = self.work_dir()
+            if not self.model_loaded():
+                self.q.put(("loading", None))
+            while True:
+                calls, stats = self.stream_reply(ctx, folder)
+                stopped = self.stop_event.is_set()
+                if not calls or stopped:
+                    break
+                self.q.put(("segment", len(self.history) - 1))
+                for call in calls:
+                    self.call_tool(call["function"], folder)
+                    if self.stop_event.is_set():
+                        break
+                if self.stop_event.is_set():
+                    stopped = True
+                    break
+        except requests.ConnectionError:
+            if not self.stop_event.is_set():
+                self.q.put(("error", "[error: can't reach Ollama at localhost:11434. Is it running?]"))
+                self.q.put(("offline", None))
+        except Exception as e:
+            if not self.stop_event.is_set():
+                self.q.put(("error", f"[error: {e}]"))
+        self.resp = None
+        self.q.put(("done", (stats, stopped or self.stop_event.is_set())))
+
+    def stream_reply(self, ctx, folder):
+        """One answer from the model, streamed into the chat and added to the history.
+        Returns (the tool calls it made, stats)."""
+        reply = thinking = ""
+        calls, stats = [], None
+        body = {
+            "model": self.model,
+            "messages": self.payload_messages(),
+            "stream": True,
+            "options": self.model_options(ctx),
+        }
+        if folder:
+            body["tools"] = agent.TOOLS
+        try:  # a reply cut short (Stop, or an error) is kept as far as it got
+            with requests.post(URL, json=body, stream=True, timeout=300) as r:
                 self.resp = r
                 r.raise_for_status()
                 for line in r.iter_lines():
@@ -1298,6 +1529,8 @@ class MyApp(ctk.CTk):
                     if not line:
                         continue
                     chunk = json.loads(line)
+                    if chunk.get("error"):
+                        raise RuntimeError(chunk["error"])
                     msg = chunk.get("message", {})
                     if msg.get("thinking"):
                         thinking += msg["thinking"]
@@ -1305,6 +1538,7 @@ class MyApp(ctk.CTk):
                     if msg.get("content"):
                         reply += msg["content"]
                         self.q.put(("token", msg["content"]))
+                    calls += msg.get("tool_calls") or []
                     if chunk.get("done"):
                         n, ns = chunk.get("eval_count"), chunk.get("eval_duration")
                         if n and ns:
@@ -1314,30 +1548,60 @@ class MyApp(ctk.CTk):
                                 stats["ctx"] = prompt + n
                                 stats["ctx_max"] = ctx
                         break
-        except requests.ConnectionError:
-            if not self.stop_event.is_set():
-                self.q.put(("error", "[error: can't reach Ollama at localhost:11434. Is it running?]"))
-                self.q.put(("offline", None))
-        except Exception as e:
-            if not self.stop_event.is_set():
-                self.q.put(("error", f"[error: {e}]"))
-        self.resp = None
-        stopped = self.stop_event.is_set()
-        if reply:
-            entry = {"role": "assistant", "content": reply}
-            if stopped:
-                entry["stopped"] = True
-            if thinking:
-                entry["thinking"] = thinking
-            if stats:
-                entry["stats"] = stats
-            self.history.append(entry)
-        self.q.put(("done", (stats, stopped)))
+        finally:
+            if self.stop_event.is_set():
+                calls = []  # stopped: they won't run
+            if reply or calls:
+                entry = {"role": "assistant", "content": reply}
+                if self.stop_event.is_set():
+                    entry["stopped"] = True
+                if thinking:
+                    entry["thinking"] = thinking
+                if calls:
+                    entry["tool_calls"] = calls
+                elif stats:
+                    entry["stats"] = stats
+                self.history.append(entry)
+        return calls, stats
+
+    def call_tool(self, call, folder):
+        """Run one tool call (asking first for changes and commands) and add its
+        result to the history."""
+        name, args = call.get("name", ""), call.get("arguments") or {}
+        allowed = name not in agent.ASK
+        if name in agent.ASK and not self.stop_event.is_set():
+            self.q.put(("ask", agent.request(name, args)))
+            allowed = self.answers.get()
+        if allowed:
+            text, images = agent.run(name, args, folder, self.stop_event)
+        else:
+            text, images = "The user denied this.", []
+        entry = {"role": "tool", "tool_name": name, "content": text, "args": args}
+        if not allowed:
+            entry["denied"] = True
+        names = [n for n in map(store_image, images) if n]
+        if names:
+            entry["images"] = names
+        self.history.append(entry)
+        self.q.put(("tool", entry))
+
+    def answer(self, allowed):
+        """Allow / Deny clicked (or Stop) for the tool call waiting on you."""
+        if self.asking:
+            self.asking = False
+            self.renderer.drop_ask()
+            self.answers.put(allowed)
 
     def poll(self):
         try:
             while True:
                 kind, data = self.q.get_nowait()
+                if kind == "loading":
+                    if self.load_start is None:  # else it's counting since the app opened
+                        self.load_start = time.monotonic()
+                        self.tick_loading()
+                    continue
+                self.end_loading()  # anything else means it's loaded (or failed)
                 if kind == "token":
                     self.renderer.feed(data)
                     if self.speak_buf is not None:
@@ -1350,16 +1614,30 @@ class MyApp(ctk.CTk):
                     self.renderer.show_error(data)
                 elif kind == "offline":
                     self.set_online(False)
+                elif kind == "segment":  # the model called tools: its text so far ends here
+                    self.renderer.finish()
+                    if self.renderer.think_secs is not None:
+                        self.history[data]["think_secs"] = self.renderer.think_secs
+                    self.renderer.start()
+                elif kind == "ask" and self.stop_event.is_set():
+                    self.answers.put(False)  # stopped before it was asked
+                elif kind == "ask":
+                    self.asking = True
+                    self.renderer.ask(data, lambda: self.answer(True), lambda: self.answer(False))
+                elif kind == "tool":
+                    self.show_tool(data)
                 elif kind == "done":
                     stats, stopped = data
-                    if self.history and self.history[-1]["role"] == "assistant":
+                    last = self.history[-1] if self.history else {}
+                    if last.get("role") == "assistant" and not last.get("tool_calls"):
                         actions = self.reply_actions(len(self.history) - 1)
                     else:  # no reply: failed (e.g. Ollama down) or stopped before any text
                         actions = [("Retry", self.regenerate, None)]
                         self.conversing = False
                     self.renderer.finish(stats=stats, stopped=stopped, actions=actions)
+                    self.update_ctx_bar()
                     secs = self.renderer.think_secs
-                    if secs is not None and self.history and self.history[-1]["role"] == "assistant":
+                    if secs is not None and last.get("role") == "assistant":
                         self.history[-1]["think_secs"] = secs
                     if self.speak_buf is not None:  # the rest of the reply, then done
                         self.speaker.feed(self.speak_buf)
@@ -1382,9 +1660,9 @@ class MyApp(ctk.CTk):
         self.response.configure(state="normal")
         self.response.delete("1.0", "end")
         self.response.configure(state="disabled")
-        for b in self.bubbles:
+        for b in self.bubbles + self.tool_thumbs:
             b.destroy()
-        self.bubbles = []
+        self.bubbles, self.tool_thumbs = [], []
         self.renderer.clear()
 
     def bubble_wrap(self):
@@ -1424,9 +1702,7 @@ class MyApp(ctk.CTk):
         bubble.thumb = thumb  # keep a reference so Tk doesn't drop the image
         if thumb:  # click the pictures to open them in the image viewer
             bubble.configure(cursor="hand2")
-            bubble.bind("<Button-1>", lambda e: [
-                subprocess.Popen(["xdg-open", str(IMAGE_DIR / n)]) for n in images
-                if (IMAGE_DIR / n).is_file()])
+            bubble.bind("<Button-1>", lambda e: open_images(images))
         # wheel over the bubble should still scroll the chat
         self.renderer.forward_wheel(bubble)
         bubble.bind("<Button-3>", lambda e: self.bubble_menu(e, text, index))
@@ -1591,8 +1867,13 @@ class MyApp(ctk.CTk):
         lines = [f"# {data['title']}", ""]
         try:
             for m in data["messages"]:
-                lines += ["## You" if m["role"] == "user" else "## Assistant", ""]
+                if m["role"] == "tool":
+                    lines += [f"> {agent.describe(m['tool_name'], m.get('args', {}), m.get('denied'))}", ""]
+                    continue
                 text = strip_think(m["content"]).strip()
+                if m.get("tool_calls") and not text:
+                    continue
+                lines += ["## You" if m["role"] == "user" else "## Assistant", ""]
                 if text:
                     lines += [text, ""]
                 for n in m.get("images", []):
@@ -1698,6 +1979,7 @@ class MyApp(ctk.CTk):
         self.history = []
         self.chat_id = None
         self.clear_response()
+        self.update_ctx_bar()
 
     def load_chat(self, path):
         if self.generating:
@@ -1710,13 +1992,31 @@ class MyApp(ctk.CTk):
 
     def render_history(self):
         self.clear_response()
+        self.update_ctx_bar()
         for i, m in enumerate(self.history):
             if m["role"] == "user":
                 self.add_user_bubble(m["content"], i, m.get("images"))
+            elif m["role"] == "tool":
+                self.show_tool(m)
             else:
                 self.renderer.start(think_secs=m.get("think_secs"))
                 if m.get("thinking"):
                     self.renderer.think(m["thinking"])
                 self.renderer.feed(m["content"])
                 self.renderer.finish(stats=m.get("stats"), stopped=m.get("stopped", False),
-                                     actions=self.reply_actions(i))
+                                     actions=() if m.get("tool_calls") else self.reply_actions(i))
+
+    def show_tool(self, m):
+        """A tool call's heading and result (folded) in the chat."""
+        self.renderer.tool(agent.describe(m["tool_name"], m.get("args", {}), m.get("denied")),
+                           m["content"])
+        names = m.get("images")
+        thumb = names and thumbnail(names, round(160 * self.response._get_widget_scaling()))
+        if thumb:  # click to open it in the image viewer
+            label = tk.Label(self.response._textbox, image=thumb, bd=0, bg=self.t["surface"],
+                             cursor="hand2")
+            label.thumb = thumb  # keep a reference so Tk doesn't drop the image
+            label.bind("<Button-1>", lambda e: open_images(names))
+            self.renderer.forward_wheel(label)
+            self.renderer.embed(label, "tool_embed")
+            self.tool_thumbs.append(label)
