@@ -42,7 +42,9 @@ built with Python and [CustomTkinter](https://github.com/TomSchimansky/CustomTki
   and speed for reading aloud (with a Test button), and the dictation options
 - Let it work on a folder (Settings → Work folder, for models that can use tools): it reads and
   searches files, changes them, runs commands such as `python3 main.py` and looks at the pictures
-  they make. You allow or deny each change and command in the chat. The folder button in the toolbar
+  they make. You allow or deny each change and command in the chat; Allow all lets the rest of that
+  reply go ahead, but still asks about commands that delete, install, use the network or reach
+  outside the folder. The folder button in the toolbar
   opens the work folder. Notes in its `knowledge/` folder help the model: `knowledge/overall.md` is
   sent with every message, and the other files there are listed so it can read the ones it needs
 - Dark and light themes

@@ -396,16 +396,23 @@ class ReplyRenderer:
         self.tb.tag_config(b, elide=True)
         self.tb.tag_bind(h, "<Button-1>", lambda e: self.toggle_think(h, b))
 
-    def ask(self, text, allow, deny):
-        """What the model wants to do, with Allow and Deny buttons under it;
-        drop_ask() removes it all once answered."""
+    def ask(self, text, allow, deny, allow_all=None):
+        """What the model wants to do, with Allow (Allow all, if given) and Deny
+        buttons under it; drop_ask() removes it all once answered."""
         self.insert(text.rstrip("\n") + "\n", ("tool", "act_ask"))
         bar = tk.Frame(self.tb, bd=0)
         self.ask_bar = bar
-        bar.buttons = [ctk.CTkButton(bar, text=label, width=72, height=26, command=cmd)
-                       for label, cmd in (("Allow", allow), ("Deny", deny))]
+        choices = [("Allow", allow, "allow"), ("Allow all", allow_all, "allow"), ("Deny", deny, "deny")]
+        bar.buttons = []
+        for label, cmd, kind in choices:
+            if cmd:
+                b = ctk.CTkButton(bar, text=label, width=72, height=26, command=cmd)
+                b.kind = kind
+                bar.buttons.append(b)
         for i, b in enumerate(bar.buttons):
-            b.grid(row=0, column=i, padx=(0, 6) if i == 0 else 0)
+            for part in b.winfo_children():  # CTk sets no hand cursor on Linux; its parts cover the frame
+                part.configure(cursor="hand2")
+            b.grid(row=0, column=i, padx=(0, 6) if i < len(bar.buttons) - 1 else 0)
         self.style_ask()
         self.forward_wheel(bar)
         self.embed(bar, "tool_embed", "act_ask")
@@ -415,8 +422,8 @@ class ReplyRenderer:
         if bar is None or t is None:
             return
         bar.configure(bg=t["surface"])
-        for b, kind in zip(bar.buttons, ("allow", "deny")):
-            b.configure(fg_color=t[kind], hover_color=t[f"{kind}_hover"],
+        for b in bar.buttons:
+            b.configure(fg_color=t[b.kind], hover_color=t[f"{b.kind}_hover"],
                         text_color=t["ai_text"], bg_color=t["surface"])
 
     def drop_ask(self):

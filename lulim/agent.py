@@ -3,6 +3,7 @@ commands and look at pictures. Paths are relative to the work folder and can't
 leave it; commands run in it (the app asks before changes and commands)."""
 import os
 import re
+import shlex
 import signal
 import subprocess
 from pathlib import Path
@@ -109,6 +110,44 @@ def describe(name, args, denied=False):
     if denied:
         return f"Denied: {TODO.get(name, name)} {target(name, args)}"
     return f"{DONE.get(name, name)} {target(name, args)}"
+
+
+# commands that still need asking after "Allow all": they reach outside the work folder,
+# delete, install, or use the network. A seatbelt, not a sandbox: it can be fooled.
+RISKY = [
+    (re.compile(r"\b(rm|rmdir|shred|dd|mkfs\w*|chmod|chown|truncate)\b"), "it deletes or overwrites"),
+    (re.compile(r"\b(sudo|su|pkexec|systemctl|reboot|shutdown|kill|pkill|killall)\b"),
+     "it changes the system or other programs"),
+    (re.compile(r"\b(curl|wget|ssh|scp|rsync|ftp|nc)\b"), "it uses the network"),
+    (re.compile(r"\bgit\s+(push|reset|clean|checkout|restore|rebase|filter-branch)\b"),
+     "it changes git history or files"),
+    (re.compile(r"\b(pip3?|pipx|uv|npm|dnf|yum|apt|apt-get|flatpak|cargo|gem)\s+"
+                r"(install|uninstall|remove|add|erase)\b|\bpython3?\s+-m\s+pip\b"),
+     "it installs or removes software"),
+]
+
+
+def risk(name, args, folder):
+    """Why a call still needs asking after "Allow all", or None. Only commands can
+    be risky: the file tools can't leave the work folder."""
+    if name != "run_command":
+        return None
+    command = str(args.get("command", ""))
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    root = Path(folder).resolve()
+    for word in words:
+        for part in word.replace(">", "=").replace("<", "=").split("="):
+            if part == "/dev/null" or not (part.startswith(("/", "~")) or ".." in part):
+                continue
+            if not (root / Path(part).expanduser()).resolve().is_relative_to(root):
+                return f"it uses a path outside the work folder ({part})"
+    for rx, why in RISKY:
+        if rx.search(command):
+            return why
+    return None
 
 
 def request(name, args):

@@ -994,6 +994,7 @@ class MyApp(ctk.CTk):
     def start_reply(self):
         """Ask the model to answer the history as it stands."""
         self.generating = True
+        self.allow_all = False  # "Allow all" lasts until this reply ends
         self.stop_event.clear()
         self.show_stop_btn()
         self.renderer.start()
@@ -1570,8 +1571,12 @@ class MyApp(ctk.CTk):
         name, args = call.get("name", ""), call.get("arguments") or {}
         allowed = name not in agent.ASK
         if name in agent.ASK and not self.stop_event.is_set():
-            self.q.put(("ask", agent.request(name, args)))
-            allowed = self.answers.get()
+            reason = agent.risk(name, args, folder)
+            if self.allow_all and not reason:
+                allowed = True
+            else:
+                self.q.put(("ask", (agent.request(name, args), reason)))
+                allowed = self.answers.get()
         if allowed:
             text, images = agent.run(name, args, folder, self.stop_event)
         else:
@@ -1585,10 +1590,15 @@ class MyApp(ctk.CTk):
         self.history.append(entry)
         self.q.put(("tool", entry))
 
-    def answer(self, allowed):
-        """Allow / Deny clicked (or Stop) for the tool call waiting on you."""
+    def answer(self, allowed, all_calls=False):
+        """Allow / Allow all / Deny clicked (or Stop) for the tool call waiting on you.
+        Allow all: changes and commands go ahead without asking until the reply ends,
+        except commands agent.risk() flags."""
         if self.asking:
             self.asking = False
+            if all_calls:
+                self.allow_all = True
+                self.show_note("Allow all: on for this reply", 4000)
             self.renderer.drop_ask()
             self.answers.put(allowed)
 
@@ -1623,7 +1633,11 @@ class MyApp(ctk.CTk):
                     self.answers.put(False)  # stopped before it was asked
                 elif kind == "ask":
                     self.asking = True
-                    self.renderer.ask(data, lambda: self.answer(True), lambda: self.answer(False))
+                    text, reason = data
+                    if self.allow_all:  # only risky calls get here then
+                        text += f"\n(Asking even with Allow all on: {reason}.)"
+                    self.renderer.ask(text, lambda: self.answer(True), lambda: self.answer(False),
+                                      None if self.allow_all else lambda: self.answer(True, True))
                 elif kind == "tool":
                     self.show_tool(data)
                 elif kind == "done":
